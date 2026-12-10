@@ -15,7 +15,7 @@ on:
         description: "URL del servidor SonarQube alcanzable desde el runner"
         type: string
         required: false
-        default: "http://localhost:9005"
+        default: "https://sq.simon-movilidad.com/"
       sonar-project-key:
         description: "Clave del proyecto en SonarQube (vacío = nombre del repo)"
         type: string
