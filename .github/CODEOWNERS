@@ -23,13 +23,6 @@
 /.github/workflows/validate-*.yml   @juanmoya-bit
 
 # ─────────────────────────────────────────────────────────────────────────
-# Scripts de soporte
-# ─────────────────────────────────────────────────────────────────────────
-/scripts/                           @juanmoya-bit
-/scripts/ai/                        @juanmoya-bit
-/report-templates/                  @juanmoya-bit
-
-# ─────────────────────────────────────────────────────────────────────────
 # Configuración del repo — review especialmente cuidadoso
 # ─────────────────────────────────────────────────────────────────────────
 /.github/CODEOWNERS                 @juanmoya-bit

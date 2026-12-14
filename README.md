@@ -1,51 +1,59 @@
 # pipelines-centrales
 
-Repositorio central de pipelines de seguridad SSDLC para la organización.
-Los repositorios de aplicaciones consumen estos workflows reutilizables sin necesidad de configuración adicional.
+Workflows reutilizables de GitHub Actions del pipeline DevSecOps de Simón Movilidad.
+**Aquí solo vive la orquestación de Actions**: qué jobs existen y en qué runner corren.
+Los motores, las reglas, el Quality Gate, los PDF y el Excel viven en
+[`DevSecOpsSM/pipelines-scripts`](https://github.com/DevSecOpsSM/pipelines-scripts) y son
+los mismos que ejecuta Jenkins (repo `pipelines-jenkins`): por eso los dos pipelines
+detectan lo mismo y entregan los mismos reportes.
 
-## Arquitectura
+## Los tres repositorios
+
+| Repositorio | Qué contiene | Quién lo usa |
+|---|---|---|
+| `pipelines-centrales` (este) | Workflows `sec-*.yml`, el orquestador `sec-pipeline.yml` y el caller de ejemplo | GitHub Actions |
+| `pipelines-jenkins` | `pipeline.groovy` y el stub que se pega en cada job | Jenkins |
+| `pipelines-scripts` | Scanners (`run_<motor>.sh`), PDF, JSON/SARIF, Excel, Quality Gate, `config/` y `versions.env` | Los dos |
+
+Un solo número identifica toda la versión: el tag de `pipelines-scripts` (hoy `v2.0.0`).
+Los workflows lo reciben en `scripts-ref`; Jenkins lo fija en `scripts.version`.
+
+## Workflows
+
+| Workflow | Motores (jobs) | Aplica |
+|---|---|---|
+| `sec-hooks.yml` | pre-commit | siempre (fuera del Quality Gate) |
+| `sec-secrets.yml` | Gitleaks | siempre |
+| `sec-sast.yml` | Semgrep | siempre |
+| `sec-sca.yml` | Trivy · Dependency-Check · govulncheck | Trivy siempre; DC si hay Java/.NET; govulncheck si hay `go.mod` |
+| `sec-containers.yml` | KICS · Hadolint | si hay Dockerfile, compose, Kubernetes, Helm o Terraform |
+| `sec-iac-terraform.yml` | Checkov · TFLint | solo si hay `.tf` (si no, comentar el job) |
+| `sec-sonarqube.yml` | SonarQube | siempre (runner self-hosted) |
+| `sec-consolidar.yml` | — | último job: PDF por motor, Quality Gate, JSON/SARIF y Excel |
+| `sec-defectdojo-upload.yml` | — | opcional: sube los JSON a DefectDojo |
+
+Un motor que no aplica al repo no genera archivos. Cada job sube su carpeta parcial como
+artifact `sm-partial-*`; `sec-consolidar.yml` las junta y deja:
 
 ```
-pipelines-centrales/                    ← Este repositorio (Internal)
-├── .github/workflows/
-│   ├── sec-hooks.yml                   ← Etapa 0: Pre-commit hooks
-│   ├── sec-secrets.yml                 ← Etapa 1: Gitleaks + TruffleHog
-│   ├── sec-sast.yml                    ← Etapa 2: Semgrep OWASP Top 10
-│   ├── sec-sca.yml                     ← Etapa 3: OWASP Dependency-Check
-│   └── sec-containers.yml              ← Etapa 4: KICS + Hadolint + Trivy
-├── report-templates/                   ← Scripts Python de referencia
-│   ├── gitleaks_report.py
-│   ├── trufflehog_report.py
-│   ├── semgrep_report.py
-│   ├── kics_report.py
-│   └── hadolint_report.py
-└── examples/
-    └── seguridad.yml                   ← Archivo consumidor de ejemplo
+{Repo}_Cybersecurity_Reports_{CODE}/
+├── {Repo}_Json_{CODE}/                  un JSON por motor
+├── {Repo}_Sarif_{CODE}/                 SARIF de los motores que lo emiten
+├── {Repo}_Reports_{CODE}/               un PDF por motor (solo los que corrieron)
+├── {Repo}_Quality_Gate_{CODE}.json
+└── {Repo}_vulnerability_Report_{CODE}.xlsx   (Resumen · Hallazgos · Code Smells)
 ```
----
 
-## 🏛️ Arquitectura del Sistema
+`{CODE}` = `CYBER-{SIGLAS_REPO}-{run_number}`. El Quality Gate aplica la tabla CVSSv3
+institucional: Crítica, Alta y Media > 0 bloquean; Baja > 20; Informativa > 50. Solo
+cuentan vulnerabilidades reales (SonarQube: vulnerabilidades y hotspots); bugs y code
+smells van aparte y la cobertura nunca aplica.
 
-La estrategia se basa en el principio de **Shift Left** (desplazar la seguridad a la izquierda), detectando vulnerabilidades en el mismo momento en que el desarrollador hace un *Push* o *Pull Request*.
+## Cómo usar en un repositorio
 
-
-
-### Componentes de la Arquitectura:
-1. **App Repo (El Disparador):** El repositorio del proyecto invoca los flujos de este repositorio central.
-2. **Pipelines Centrales (Motores de Análisis):** Se ejecutan herramientas líderes de la industria en formato "offline" y "auditoría".
-3. **Motor de Procesamiento (Python):** Estandariza los resultados crudos de las herramientas en reportes útiles.
-4. **Remediación (Salidas):** Genera Issues automatizados para desarrolladores y reportes PDF para auditores.
-
----
-## Herramientas por etapa (SSDLC)
-
-| Etapa | Workflow | Herramientas | Propósito |
-|-------|----------|-------------|-----------|
-| 0 | `sec-hooks.yml` | pre-commit | Validaciones básicas pre-commit |
-| 1 | `sec-secrets.yml` | Gitleaks (Docker) · TruffleHog | Detección de secretos expuestos |
-| 2 | `sec-sast.yml` | Semgrep | SAST multi-lenguaje OWASP Top 10 |
-| 3 | `sec-sca.yml` | OWASP Dependency-Check | CVEs en dependencias (SCA) |
-| 4 | `sec-containers.yml` | KICS · Hadolint · Trivy | Seguridad IaC y contenedores |
+Copie [examples/seguridad.yml](examples/seguridad.yml) a `.github/workflows/seguridad.yml`
+y comente los jobs que el repo no necesita (por ejemplo `iac` si no tiene Terraform).
+Todos los `@v2.0.0` y `scripts-ref` deben ser el mismo tag.
 
 ## Modelo de ramas
 
@@ -90,26 +98,9 @@ Toda PR pasa por:
 - ✅ Revisión de [CODEOWNERS](.github/CODEOWNERS)
 - ✅ Checks de actionlint + yamllint (vía pre-commit)
 
-## Cómo usar en un repositorio de aplicación
-
-Copia el archivo [examples/seguridad.yml](examples/seguridad.yml) a `.github/workflows/seguridad.yml` en tu repositorio:
-
-```yaml
-jobs:
-  secretos:
-    uses: MiOrg/pipelines-centrales/.github/workflows/sec-secrets.yml@main
-
-  sast:
-    uses: MiOrg/pipelines-centrales/.github/workflows/sec-sast.yml@main
-
-  sca:
-    uses: MiOrg/pipelines-centrales/.github/workflows/sec-sca.yml@main
-    secrets:
-      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}  # opcional
-
-  contenedores:
-    uses: MiOrg/pipelines-centrales/.github/workflows/sec-containers.yml@main
-```
+> El triage de hallazgos, la allowlist central de Gitleaks y la verificación de autorización por
+> middleware (Semgrep) se documentan en `pipelines-scripts` (`docs/triage.md`), porque esa lógica
+> vive allí y es la misma para Jenkins y Actions.
 
 ## Configuración de la organización GitHub (pasos únicos)
 
@@ -162,30 +153,22 @@ GitHub → MiOrg → Settings → Actions → General
 
 Esto es suficiente para workflows reutilizables con repositorios Internal.
 
-## Características de diseño
+### 5. (Obligatorio) Exigir revisión de CODEOWNERS en `main`
 
-- **Cero configuración extra**: ningún repositorio cliente necesita tokens SaaS, licencias ni PATs
-- **Modo auditoría**: `continue-on-error: true` en todos los pasos — reporta sin bloquear
-- **Reportes HTML nativos**: generados con Python inlineado, sin dependencias de terceros
-- **Carpeta por repositorio**: los artefactos se organizan como `reports/{nombre-repo}/`
-- **Fix NVD 429**: caché semanal de la base de datos NVD + delay de 6s entre peticiones
-- **Trivy HTML**: plantilla descargada vía `curl` para evitar errores de path en Docker
-- **Gitleaks sin licencia**: usa `zricethezav/gitleaks:latest` directamente, NO la acción oficial
+[CODEOWNERS](.github/CODEOWNERS) protege la allowlist central de Gitleaks
+(`config/gitleaks.toml`) y los scripts que deciden qué hallazgos dejan de
+contar en el gate. **Sin esta protección activa, CODEOWNERS solo sugiere
+revisores y no bloquea nada.**
 
-## Artefactos generados
+```
+GitHub → MiOrg/pipelines-centrales → Settings → Branches (o Rules → Rulesets)
+→ regla de protección de main
+→ ✅ Require a pull request before merging
+→ ✅ Require review from Code Owners
+```
 
-Cada pipeline sube los reportes como GitHub Actions Artifacts (retención: 30 días):
-
-| Artifact | Contenido |
-|----------|-----------|
-| `security-hooks-report` | `{repo}/kicks-report.html` |
-| `security-secrets-gitleaks` | `{repo}/gitleaks-report.html` |
-| `security-secrets-trufflehog` | `{repo}/trufflehog-report.html` |
-| `security-sast-semgrep` | `{repo}/semgrep-report.html` |
-| `security-sca-dependency-check` | `{repo}/dependency-check-report.html` |
-| `security-containers-kics` | `{repo}/kics-report.html` |
-| `security-containers-hadolint` | `{repo}/hadolint-report.html` |
-| `security-containers-trivy` | `{repo}/trivy-fs-report.html` + `trivy-image-report.html` |
+Verificación: abrir un PR que toque `config/gitleaks.toml` y confirmar que
+GitHub pide la aprobación del owner antes de permitir el merge.
 
 ---
 

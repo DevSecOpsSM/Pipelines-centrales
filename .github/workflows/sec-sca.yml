@@ -1,381 +1,168 @@
 # ═══════════════════════════════════════════════════════════════════════════
-# SSDLC · Etapa 4 — SCA (Software Composition Analysis)
+# Security - SCA (Trivy, Dependency-Check, govulncheck)
 #
-# Herramienta: OWASP Dependency-Check (Docker)
-# Fix NVD 429: cache semanal de la BD NVD + delay 6s entre peticiones
-# (NVD_API_KEY opcional acelera el escaneo)
+# Motores: Trivy (todos los repos), Dependency-Check (solo si hay Java o .NET) y
+# govulncheck (solo si hay go.mod). Cada uno decide por sí mismo si aplica al repo:
+# si no aplica no genera archivos.
 #
-# Mapeo CVSSv3:
-#   Dependency-Check ya usa CVSSv3 nativo (CRITICAL/HIGH/MEDIUM/LOW) → directo
+# Workflow reutilizable. NO contiene lógica de seguridad: hace checkout del repo y de
+# DevSecOpsSM/pipelines-scripts (mismo tag que usa Jenkins) y ejecuta sus scripts, de
+# modo que Actions y Jenkins corren exactamente lo mismo. El resultado parcial sale como
+# artifact sm-partial-*; el job final (sec-consolidar.yml) los junta, genera los PDF,
+# el Quality Gate y el Excel.
 #
-# Modo Auditoría: continue-on-error en el scan. La decisión final la toma el
-# consolidador en el `seguridad.yml` del repo consumidor.
+# Modo auditoría: el motor corre con continue-on-error. La decisión pass/fail la toma
+# sec-consolidar.yml aplicando la tabla CVSSv3 institucional.
 # ═══════════════════════════════════════════════════════════════════════════
 
-name: Security - SCA (OWASP Dependency-Check)
+name: "Security - SCA (Trivy, Dependency-Check, govulncheck)"
 
 on:
   workflow_call:
+    inputs:
+      scripts-ref:
+        description: "Tag (o rama) de DevSecOpsSM/pipelines-scripts con los motores, el gate y los reportes"
+        type: string
+        required: false
+        default: "v2.0.0"
+      goprivate:
+        description: "Módulos Go privados (GOPRIVATE), p. ej. github.com/Simon-Movilidad/*"
+        type: string
+        required: false
+        default: ""
     secrets:
-      NVD_API_KEY:
-        description: "API Key opcional de NVD (nvd.nist.gov) para acelerar el escaneo"
+      GO_PRIVATE_TOKEN:
+        description: "Token de lectura de los módulos Go privados (solo los repos que dependen de go-kit)"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
-  dependency-check:
-    name: "OWASP Dependency-Check — SCA"
-    runs-on: ubuntu-latest
+  trivy:
+    name: "Trivy — SCA"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
-
     steps:
-      - name: Checkout repositorio
+      - name: Checkout del repositorio
         uses: actions/checkout@v4
-
-      - name: Obtener clave de caché semanal
-        id: cache-key
-        run: echo "week=$(date +%Y-W%V)" >> "$GITHUB_OUTPUT"
-
-      - name: Restaurar caché NVD (base de datos semanal)
-        id: nvd-cache
-        uses: actions/cache@v4
         with:
-          path: .dc-cache
-          key: owasp-dc-nvd-${{ runner.os }}-${{ steps.cache-key.outputs.week }}
-          restore-keys: |
-            owasp-dc-nvd-${{ runner.os }}-
+          fetch-depth: 0
+          path: src
 
-      - name: Crear directorios de trabajo
-        run: |
-          mkdir -p .dc-cache
-          mkdir -p "reports/${{ github.event.repository.name }}"
-          chmod -R 777 .dc-cache
+      - name: Checkout de pipelines-scripts
+        uses: actions/checkout@v4
+        with:
+          repository: DevSecOpsSM/pipelines-scripts
+          ref: ${{ inputs.scripts-ref }}
+          path: pipelines-scripts
 
-      - name: Ejecutar OWASP Dependency-Check (Docker)
+      - name: Entorno común
+        run: sh pipelines-scripts/scanners/gh_env.sh
+
+      - name: "Trivy — SCA"
         continue-on-error: true
-        env:
-          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
-        run: |
-          NVD_ARGS=""
-          if [ -n "$NVD_API_KEY" ]; then
-            NVD_ARGS="--nvdApiKey $NVD_API_KEY"
-            echo "[DC] Usando NVD API Key — mayor velocidad de actualización"
-          else
-            echo "[DC] Sin NVD API Key — delay 6s entre peticiones para evitar rate-limit"
-          fi
+        run: sh pipelines-scripts/scanners/engine_job.sh run_trivy.sh "Trivy"
 
-          docker run --rm \
-            -v "$PWD:/src" \
-            -v "$PWD/.dc-cache:/usr/share/dependency-check/data" \
-            owasp/dependency-check:latest \
-            --project "${{ github.event.repository.name }}" \
-            --scan /src \
-            --format HTML \
-            --format JSON \
-            --out "/src/reports/${{ github.event.repository.name }}" \
-            --failOnCVSS 99 \
-            --nvdApiDelay 6000 \
-            --disableAssembly \
-            $NVD_ARGS || true
-
-      - name: Fallback HTML si Dependency-Check no generó reporte
-        if: always()
-        env:
-          REPO_NAME: ${{ github.event.repository.name }}
-          REPO_FULL: ${{ github.repository }}
-          SHA:       ${{ github.sha }}
-          REF:       ${{ github.ref_name }}
-          PYTHON_SCRIPT: |
-            import json, html, os
-            from datetime import datetime
-
-            repo_name = os.environ['REPO_NAME']
-            repo_full = os.environ['REPO_FULL']
-            sha       = os.environ['SHA'][:7]
-            ref       = os.environ['REF']
-            fecha     = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
-            out_dir   = f"reports/{repo_name}"
-
-            html_path = os.path.join(out_dir, "dependency-check-report.html")
-            json_path = os.path.join(out_dir, "dependency-check-report.json")
-
-            if os.path.exists(html_path) and os.path.getsize(html_path) > 1000:
-                print(f"[DC] Reporte HTML nativo OK ({os.path.getsize(html_path)} bytes)")
-                exit(0)
-
-            print("[DC] Reporte HTML nativo ausente — generando desde JSON...")
-
-            vulns = []
-            dep_count = 0
-            if os.path.exists(json_path):
-                try:
-                    data = json.load(open(json_path, encoding="utf-8"))
-                    deps = data.get("dependencies", [])
-                    dep_count = len(deps)
-                    for dep in deps:
-                        for v in dep.get("vulnerabilities", []):
-                            v["_dep"] = dep.get("fileName", "?")
-                            vulns.append(v)
-                except Exception as e:
-                    print(f"[DC] Error leyendo JSON: {e}")
-
-            def cvss_score(v):
-                return float(v.get("cvssv3", {}).get("baseScore",
-                       v.get("cvssv2", {}).get("score", 0)) or 0)
-            vulns.sort(key=cvss_score, reverse=True)
-
-            total = len(vulns)
-            counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-            for v in vulns:
-                sev = v.get("severity", "").upper()
-                if sev in counts:
-                    counts[sev] += 1
-
-            SEV_CSS = {
-                "CRITICAL": "badge-critical", "HIGH": "badge-high",
-                "MEDIUM":   "badge-medium",   "LOW":  "badge-low",
-            }
-
-            rows = ""
-            for v in vulns[:300]:
-                sev  = v.get("severity", "?").upper()
-                css  = SEV_CSS.get(sev, "badge-low")
-                name = html.escape(v.get("name", "?"))
-                dep  = html.escape(v.get("_dep", "?"))
-                score = v.get("cvssv3", {}).get("baseScore", "") or v.get("cvssv2", {}).get("score", "") or "N/A"
-                desc = html.escape(v.get("description", "")[:180])
-                rows += f"""<tr>
-                  <td><span class="badge {css}">{sev}</span></td>
-                  <td class="cvss-score">{score}</td>
-                  <td><strong>{name}</strong></td>
-                  <td class="file-path">{dep}</td>
-                  <td style="font-size:12px;color:#8b949e">{desc}</td>
-                </tr>\n"""
-
-            status_note = ""
-            if total == 0 and dep_count == 0:
-                status_note = """
-                <div class="notice">
-                  ⚠️ <strong>Nota:</strong> OWASP Dependency-Check no pudo actualizar NVD
-                  o no encontró archivos de dependencias.
-                  Verifique que el repo contenga <code>pom.xml</code>,
-                  <code>package.json</code>, <code>requirements.txt</code>, <code>go.sum</code>, etc.
-                </div>"""
-
-            no_findings = "" if total > 0 else f"""
-              <div class="no-findings">
-                <div class="no-findings-icon">{'⚠️' if dep_count == 0 else '✅'}</div>
-                <h3>{'Sin datos de dependencias' if dep_count == 0 else 'Sin vulnerabilidades detectadas'}</h3>
-                <p>{'No se encontraron archivos de manifiesto.' if dep_count == 0 else f'{dep_count} dependencias analizadas sin hallazgos CVE.'}</p>
-              </div>"""
-
-            table = f"""
-              <table>
-                <thead>
-                  <tr>
-                    <th>Severidad</th><th>CVSS</th><th>CVE</th>
-                    <th>Dependencia</th><th>Descripción</th>
-                  </tr>
-                </thead>
-                <tbody>{rows}</tbody>
-              </table>""" if total > 0 else ""
-
-            _logo_dc = '<h2 style="color:#00F1C7;margin-bottom:10px;">Simon</h2>'
-            try:
-                import base64 as _b64dc
-                if os.path.exists("image/logo_claro.png"):
-                    with open("image/logo_claro.png","rb") as _lf:
-                        _logo_dc = f'<img src="data:image/png;base64,{_b64dc.b64encode(_lf.read()).decode()}" alt="Simon" height="45">'
-            except Exception:
-                pass
-
-            report = f"""<!DOCTYPE html>
-            <html lang="es">
-            <head>
-              <meta charset="UTF-8">
-              <title>Dependency-Check SCA Report — {repo_name}</title>
-              <style>
-                *{{box-sizing:border-box;margin:0;padding:0}}
-                body{{font-family:'Segoe UI',system-ui,sans-serif;background:#1A1A1A;color:#E7E7E7}}
-                .header{{background:#000000;border-bottom:2px solid #00F1C7;padding:30px 40px;position:relative}}
-                .logo-container{{margin-bottom:15px}}
-                .tool-badge{{background:rgba(0,241,199,0.1);border:1px solid #00F1C7;color:#00F1C7;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:700}}
-                .header h1{{font-size:26px;font-weight:700;color:#FFFFFF;margin-top:16px}}
-                .meta{{color:#B0B0B0;font-size:13px;margin-top:10px}}
-                .meta span{{margin-right:20px}}
-                .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:16px;padding:30px;max-width:1100px;margin:0 auto}}
-                .card{{background:#373737;border-radius:8px;padding:20px;text-align:center;border-top:4px solid}}
-                .card-total{{border-top-color:#B0B0B0}}.card-critical{{border-top-color:#F63D3D}}
-                .card-high{{border-top-color:#FAD900}}.card-medium{{border-top-color:#00F1C7}}.card-low{{border-top-color:#888888}}
-                .card-num{{font-size:36px;font-weight:800;line-height:1}}
-                .card-label{{font-size:11px;color:#B0B0B0;text-transform:uppercase;margin-top:8px;letter-spacing:1px}}
-                .num-total{{color:#FFFFFF}}.num-crit{{color:#F63D3D}}.num-high{{color:#FAD900}}.num-med{{color:#00F1C7}}.num-low{{color:#888888}}
-                .section{{max-width:1100px;margin:0 auto 30px;padding:0 30px}}
-                .section-title{{font-size:16px;font-weight:600;color:#00F1C7;margin-bottom:14px;padding-bottom:8px;border-bottom:1px solid #373737}}
-                .wrap{{background:#000000;border:1px solid #373737;border-radius:8px;overflow:hidden}}
-                table{{width:100%;border-collapse:collapse}}
-                thead{{background:#373737}}
-                th{{padding:14px 16px;color:#E7E7E7;font-size:12px;text-transform:uppercase;text-align:left;letter-spacing:0.5px}}
-                td{{padding:12px 16px;border-bottom:1px solid #373737;font-size:13px;vertical-align:top;color:#D1D1D1}}
-                tr:hover td{{background:#1A1A1A}}
-                .badge{{display:inline-block;padding:4px 12px;border-radius:12px;font-size:11px;font-weight:bold;text-transform:uppercase}}
-                .badge-critical{{background:rgba(246,61,61,0.15);color:#F63D3D;border:1px solid #F63D3D}}
-                .badge-high{{background:rgba(250,217,0,0.15);color:#FAD900;border:1px solid #FAD900}}
-                .badge-medium{{background:rgba(0,241,199,0.15);color:#00F1C7;border:1px solid #00F1C7}}
-                .badge-low{{background:rgba(136,136,136,0.15);color:#888888;border:1px solid #888888}}
-                .cvss-score{{font-weight:700;font-size:14px;color:#E7E7E7}}
-                .file-path{{color:#888888;font-family:monospace;font-size:12px}}
-                .no-findings{{text-align:center;padding:80px 40px}}
-                .no-findings-icon{{font-size:60px;margin-bottom:16px}}
-                .no-findings h3{{font-size:20px;color:#4EDA56;margin-bottom:8px}}
-                .no-findings p{{color:#B0B0B0}}
-                .notice{{background:rgba(250,217,0,0.08);border:1px solid #FAD900;border-radius:8px;padding:16px 20px;margin-bottom:20px;font-size:13px;color:#FAD900}}
-                .notice code{{background:#373737;padding:2px 6px;border-radius:4px;font-size:12px;color:#E7E7E7}}
-                .footer{{text-align:center;padding:30px;color:#888888;font-size:12px;border-top:1px solid #373737;margin-top:20px}}
-              </style>
-            </head>
-            <body>
-              <div class="header">
-                <div class="logo-container">{_logo_dc}</div>
-                <span class="tool-badge">OWASP DEPENDENCY-CHECK — SCA</span>
-                <h1>Software Composition Analysis (SCA) Report</h1>
-                <div class="meta">
-                  <span>📦 {html.escape(repo_full)}</span>
-                  <span>🌿 {html.escape(ref)}</span>
-                  <span>🔖 {sha}</span>
-                  <span>🕐 {fecha}</span>
-                </div>
-              </div>
-              <div class="cards">
-                <div class="card card-total"><div class="card-num num-total">{total}</div><div class="card-label">Total CVEs</div></div>
-                <div class="card card-critical"><div class="card-num num-crit">{counts["CRITICAL"]}</div><div class="card-label">Critical</div></div>
-                <div class="card card-high"><div class="card-num num-high">{counts["HIGH"]}</div><div class="card-label">High</div></div>
-                <div class="card card-medium"><div class="card-num num-med">{counts["MEDIUM"]}</div><div class="card-label">Medium</div></div>
-                <div class="card card-low"><div class="card-num num-low">{counts["LOW"]}</div><div class="card-label">Low</div></div>
-              </div>
-              <div class="section">
-                {status_note}
-                <div class="section-title">Vulnerabilidades en Dependencias</div>
-                <div class="wrap">{table}{no_findings}</div>
-              </div>
-              <div class="footer">Generado por <strong>pipelines-centrales</strong> · Equipo Cybersecurity · Simon · {fecha}<br><em>Base NVD · Cache semanal</em></div>
-            </body>
-            </html>"""
-
-            with open(html_path, "w", encoding="utf-8") as fh:
-                fh.write(report)
-            print(f"[DC Fallback] {total} CVE(s) en {dep_count} dependencia(s) → {html_path}")
-        run: python3 -c "$PYTHON_SCRIPT"
-
-      # ────────────────────────────────────────────────────────────────────
-      # Quality Gate — Generar qg-summary normalizado (CVSSv3)
-      #
-      # Mapeo Dependency-Check → CVSSv3:
-      #   Dependency-Check ya usa CRITICAL/HIGH/MEDIUM/LOW (CVSSv3 nativo)
-      #   Mapeo directo. UNKNOWN/sin severity → low (conservador).
-      #
-      # workflow_blocked si critical/high/medium > 0.
-      # ────────────────────────────────────────────────────────────────────
-      - name: Generar qg-summary-sec-sca.json
-        if: always()
-        env:
-          REPO_NAME: ${{ github.event.repository.name }}
-          PYTHON_SCRIPT: |
-            import json, os
-
-            repo_name = os.environ['REPO_NAME']
-            json_path = f"reports/{repo_name}/dependency-check-report.json"
-
-            counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-            top    = []
-            dep_count = 0
-            scan_status = "completed"
-            scan_reason = ""
-
-            if os.path.exists(json_path):
-                try:
-                    data = json.load(open(json_path, encoding="utf-8"))
-                    deps = data.get("dependencies", [])
-                    dep_count = len(deps)
-                    all_vulns = []
-                    for dep in deps:
-                        for v in dep.get("vulnerabilities", []):
-                            v["_dep"] = dep.get("fileName", "?")
-                            all_vulns.append(v)
-
-                    SEV_MAP = {"CRITICAL":"critical","HIGH":"high","MEDIUM":"medium","LOW":"low"}
-                    for v in all_vulns:
-                        sev_native = (v.get("severity") or "").upper()
-                        sev_cvss   = SEV_MAP.get(sev_native, "low")
-                        counts[sev_cvss] += 1
-
-                    # Top 10 ordenados por CVSS score descendente
-                    def cvss_score(v):
-                        return float(v.get("cvssv3", {}).get("baseScore",
-                               v.get("cvssv2", {}).get("score", 0)) or 0)
-                    all_vulns.sort(key=cvss_score, reverse=True)
-                    for v in all_vulns[:10]:
-                        sev_native = (v.get("severity") or "").upper()
-                        top.append({
-                            "tool":        "dependency-check",
-                            "severity":    SEV_MAP.get(sev_native, "low"),
-                            "rule_id":     v.get("name", "?"),
-                            "location":    str(v.get("_dep", "?")),
-                            "description": str(v.get("description", ""))[:200],
-                        })
-                except Exception as e:
-                    scan_status = "error"
-                    scan_reason = f"No se pudo procesar JSON: {e}"
-            else:
-                # No hay JSON — puede ser que el escaneo fallara o no haya dependencias
-                scan_status = "skipped"
-                scan_reason = "No se encontró JSON de Dependency-Check (sin dependencias o NVD sin actualizar)"
-
-            blocked = counts["critical"] > 0 or counts["high"] > 0 or counts["medium"] > 0
-            reason  = ""
-            if blocked:
-                parts = []
-                for sev in ("critical", "high", "medium"):
-                    if counts[sev]:
-                        parts.append(f"{counts[sev]} {sev}")
-                reason = ", ".join(parts)
-
-            summary = {
-                "schema_version":         "1.0",
-                "workflow":               "sec-sca",
-                "workflow_display_name":  "SCA (OWASP Dependency-Check)",
-                "stage_number":           4,
-                "tools":                  ["dependency-check"],
-                "scan_status":            scan_status,
-                "scan_status_reason":     scan_reason,
-                "severity_counts":        counts,
-                "top_findings":           top,
-                "workflow_blocked":       blocked,
-                "block_reason":           reason,
-            }
-
-            out_path = f"reports/{repo_name}/qg-summary-sec-sca.json"
-            with open(out_path, "w", encoding="utf-8") as fh:
-                json.dump(summary, fh, indent=2, ensure_ascii=False)
-            print(f"[qg-summary] sec-sca → {counts} blocked={blocked} status={scan_status}")
-        run: python3 -c "$PYTHON_SCRIPT"
-
-      - name: Subir reporte HTML + JSON
+      - name: Subir resultados parciales
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: security-sca-dependency-check
-          path: |
-            reports/${{ github.event.repository.name }}/dependency-check-report.html
-            reports/${{ github.event.repository.name }}/dependency-check-report.json
-          retention-days: 30
+          name: sm-partial-trivy
+          path: ${{ env.OUT_BASE }}
+          include-hidden-files: true
+          retention-days: 7
           if-no-files-found: warn
 
-      - name: Subir qg-summary (input para Quality Gate consolidador)
+  dependency-check:
+    name: "Dependency-Check — SCA (Java y .NET)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::696715199730:role/gha-secrets-reader
+          aws-region: us-east-1
+          role-session-name: gha-${{ github.run_id }}
+
+      - name: Leer NVD_API_KEY de SSM
+        run: |
+          VAL="$(aws ssm get-parameter --name /appsec/dependecy-check/WR/api-key --with-decryption --query Parameter.Value --output text)"
+          echo "::add-mask::$VAL"
+          printf '%s=%s\n' NVD_API_KEY "$VAL" >> "$GITHUB_ENV"
+
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Checkout de pipelines-scripts
+        uses: actions/checkout@v4
+        with:
+          repository: DevSecOpsSM/pipelines-scripts
+          ref: ${{ inputs.scripts-ref }}
+          path: pipelines-scripts
+
+      - name: Entorno común
+        run: sh pipelines-scripts/scanners/gh_env.sh
+
+      - name: "Dependency-Check — SCA (Java y .NET)"
+        continue-on-error: true
+        run: sh pipelines-scripts/scanners/engine_job.sh run_dependency_check.sh "OWASP Dependency-Check"
+
+      - name: Subir resultados parciales
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qg-summary-sec-sca
-          path: reports/${{ github.event.repository.name }}/qg-summary-sec-sca.json
-          retention-days: 30
+          name: sm-partial-dependency-check
+          path: ${{ env.OUT_BASE }}
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
+
+  govulncheck:
+    name: "govulncheck — SCA de Go (alcanzabilidad)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      GOPRIVATE: ${{ inputs.goprivate }}
+      GO_PRIVATE_TOKEN: ${{ secrets.GO_PRIVATE_TOKEN }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Checkout de pipelines-scripts
+        uses: actions/checkout@v4
+        with:
+          repository: DevSecOpsSM/pipelines-scripts
+          ref: ${{ inputs.scripts-ref }}
+          path: pipelines-scripts
+
+      - name: Entorno común
+        run: sh pipelines-scripts/scanners/gh_env.sh
+
+      - name: "govulncheck — SCA de Go (alcanzabilidad)"
+        continue-on-error: true
+        run: sh pipelines-scripts/scanners/engine_job.sh run_govulncheck.sh "govulncheck"
+
+      - name: Subir resultados parciales
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-partial-govulncheck
+          path: ${{ env.OUT_BASE }}
+          include-hidden-files: true
+          retention-days: 7
           if-no-files-found: warn
