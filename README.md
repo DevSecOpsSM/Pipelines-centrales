@@ -11,7 +11,7 @@ detectan lo mismo y entregan los mismos reportes.
 
 | Repositorio | Qué contiene | Quién lo usa |
 |---|---|---|
-| `pipelines-centrales` (este) | Workflows `sec-*.yml` y el caller de ejemplo | GitHub Actions |
+| `pipelines-centrales` (este) | Workflows `sec-*.yml`, el orquestador `sec-pipeline.yml` y el caller de ejemplo | GitHub Actions |
 | `pipelines-jenkins` | `pipeline.groovy` y el stub que se pega en cada job | Jenkins |
 | `pipelines-scripts` | Scanners (`run_<motor>.sh`), PDF, JSON/SARIF, Excel, Quality Gate, `config/` y `versions.env` | Los dos |
 

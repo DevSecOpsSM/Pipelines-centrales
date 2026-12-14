@@ -1,34 +1,21 @@
 # ═══════════════════════════════════════════════════════════════════════════
-# EJEMPLO — Workflow consumidor (repositorio de aplicación)
-# Archivo: .github/workflows/seguridad.yml
+# Archivo: .github/workflows/seguridad.yml  (copiar tal cual en cada repo)
 #
-# Copie este archivo en cada repositorio de la organización. No contiene lógica de
-# seguridad: cada job llama a un workflow reutilizable de pipelines-centrales, y estos
-# ejecutan los scripts de pipelines-scripts (los MISMOS que usa Jenkins). El último job
-# consolida: un PDF por motor, el Quality Gate, los JSON/SARIF y el Excel de hallazgos.
+# Flujo: clonar el repo → crear .github/workflows/ → copiar este archivo → en GitHub:
+# Actions → "Seguridad SSDLC" → Run workflow.
+# Un solo job llama al pipeline completo de pipelines-centrales (hooks, secretos, SAST,
+# SCA, contenedores, Terraform, SonarQube y consolidado: PDF por motor, Quality Gate,
+# JSON/SARIF y Excel). Los motores que no aplican al repo no generan nada.
+# Sin secrets en el repo: los tokens se leen de AWS SSM por OIDC.
 #
-# Qué motores usar: comente los jobs que el repo no necesita (p. ej. sin Terraform,
-# comente `iac`). Un motor que no aplica al repo tampoco genera archivos aunque esté activo.
-#
-#   Repo con código de aplicación → hooks, secretos, sast, sca, contenedores, sonarqube
-#   Repo solo de Terraform        → hooks, secretos, iac
-#
-# VERSIÓN: todos los `@v2.0.0` y `scripts-ref` deben ser el MISMO tag. Subir de versión =
-# cambiarlos juntos (buscar y reemplazar).
-#
-# Pre-requisitos (una sola vez, a nivel organización):
-#   1. pipelines-centrales y pipelines-scripts son públicos: ningún repo necesita
-#      permisos extra para llamarlos
-#   2. Sin secrets en los repos: el token de SonarQube y la llave NVD se leen de AWS SSM
-#      en tiempo de ejecución con OIDC (rol gha-secrets-reader, cuenta appsec)
-#   3. (si usa SonarQube) un runner self-hosted con visibilidad del servidor y AWS CLI
+# Subir de versión = cambiar el tag @v2.0.0 y scripts-ref (mismo valor).
+# Opciones (en `with:`): sonarqube: false · terraform: false · hooks: false ·
+#   sonar-project-key: "otro-nombre" · goprivate: "github.com/Simon-Movilidad/*"
 # ═══════════════════════════════════════════════════════════════════════════
 
 name: Seguridad SSDLC
 
 on:
-  # Por ahora se ejecuta a mano: Actions → Seguridad SSDLC → Run workflow.
-  # Para automatizar, descomente los disparadores que quiera.
   workflow_dispatch: {}
   # push:
   #   branches:
@@ -37,7 +24,6 @@ on:
   #   branches:
   #     - main
   # schedule:
-  #   # Escaneo nocturno completo: lunes a viernes a las 2:00 AM UTC
   #   - cron: "0 2 * * 1-5"
 
 permissions:
@@ -47,79 +33,9 @@ permissions:
   pull-requests: write    # el consolidado comenta el veredicto en el PR
 
 jobs:
-
-  # Etapa 1 · Pre-commit hooks (fuera del Quality Gate)
-  hooks:
-    name: "Etapa 1 · Pre-commit Hooks"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-hooks.yml@v2.0.0
-
-  # Etapa 2 · Secretos — Gitleaks sobre el historial completo
-  secretos:
-    name: "Etapa 2 · Secretos (Gitleaks)"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-secrets.yml@v2.0.0
+  seguridad:
+    uses: DevSecOpsSM/Pipelines-centrales/.github/workflows/sec-pipeline.yml@v2.0.0
     with:
       scripts-ref: v2.0.0
-
-  # Etapa 3 · SAST — Semgrep
-  sast:
-    name: "Etapa 3 · SAST (Semgrep)"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-sast.yml@v2.0.0
-    with:
-      scripts-ref: v2.0.0
-
-  # Etapa 4 · SCA — Trivy (siempre) + Dependency-Check (Java/.NET) + govulncheck (Go)
-  sca:
-    name: "Etapa 4 · SCA"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-sca.yml@v2.0.0
-    with:
-      scripts-ref: v2.0.0
-      # goprivate: "github.com/Simon-Movilidad/*"   # solo repos que dependen de go-kit
     # secrets:
-    #   GO_PRIVATE_TOKEN: ${{ secrets.GO_PRIVATE_TOKEN }}
-
-  # Etapa 5 · Contenedores — KICS + Hadolint (Dockerfile, compose, Kubernetes, Helm)
-  contenedores:
-    name: "Etapa 5 · Contenedores (KICS, Hadolint)"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-containers.yml@v2.0.0
-    with:
-      scripts-ref: v2.0.0
-
-  # Etapa 6 · Terraform — Checkov + TFLint. COMENTAR si el repo no tiene archivos .tf
-  # iac:
-  #   name: "Etapa 6 · Terraform (Checkov, TFLint)"
-  #   uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-iac-terraform.yml@v2.0.0
-  #   with:
-  #     scripts-ref: v2.0.0
-
-  # Etapa 7 · SonarQube — vulnerabilidades y hotspots cuentan; bugs y code smells van
-  # aparte en el Excel. Runner self-hosted con visibilidad del servidor y Docker.
-  sonarqube:
-    name: "Etapa 7 · SonarQube"
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-sonarqube.yml@v2.0.0
-    with:
-      scripts-ref: v2.0.0
-      sonar-host-url: "http://localhost:9095"
-      # sonar-project-key: "mi-proyecto"     # por defecto, el nombre del repo
-      # runner-label: "self-hosted"
-
-  # Consolidado — PDF por motor, Quality Gate, JSON/SARIF y Excel. Falla si bloquea.
-  # Debe listar en `needs` TODOS los jobs de motores que estén activos arriba.
-  consolidar:
-    name: "Quality Gate — Consolidado"
-    needs: [secretos, sast, sca, contenedores, sonarqube]   # + iac si se activa
-    if: always()
-    uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-consolidar.yml@v2.0.0
-    with:
-      scripts-ref: v2.0.0
-
-  # Etapa 8 · DefectDojo (ASOC). Corre en paralelo con el consolidado; no bloquea.
-  # defectdojo:
-  #   name: "Etapa 8 · DefectDojo Upload"
-  #   needs: [secretos, sast, sca, contenedores, sonarqube]
-  #   if: always()
-  #   uses: DevSecOpsSM/pipelines-centrales/.github/workflows/sec-defectdojo-upload.yml@v2.0.0
-  #   with:
-  #     scripts-ref: v2.0.0
-  #     defectdojo-url: "https://defectdojo.miempresa.internal"
-  #   secrets:
-  #     DEFECTDOJO_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
+    #   GO_PRIVATE_TOKEN: ${{ secrets.GO_PRIVATE_TOKEN }}   # solo repos que dependen de go-kit
