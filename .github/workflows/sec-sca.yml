@@ -31,9 +31,6 @@ on:
         required: false
         default: ""
     secrets:
-      NVD_API_KEY:
-        description: "API Key de NVD (acelera Dependency-Check)"
-        required: false
       GO_PRIVATE_TOKEN:
         description: "Token de lectura de los módulos Go privados (solo los repos que dependen de go-kit)"
         required: false
@@ -85,9 +82,21 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    env:
-      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+      id-token: write
     steps:
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::696715199730:role/gha-secrets-reader
+          aws-region: us-east-1
+          role-session-name: gha-${{ github.run_id }}
+
+      - name: Leer NVD_API_KEY de SSM
+        run: |
+          VAL="$(aws ssm get-parameter --name /appsec/dependecy-check/WR/api-key --with-decryption --query Parameter.Value --output text)"
+          echo "::add-mask::$VAL"
+          printf '%s=%s\n' NVD_API_KEY "$VAL" >> "$GITHUB_ENV"
+
       - name: Checkout del repositorio
         uses: actions/checkout@v4
         with:

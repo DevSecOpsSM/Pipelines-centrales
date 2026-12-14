@@ -19,9 +19,9 @@
 # Pre-requisitos (una sola vez, a nivel organización):
 #   1. pipelines-centrales y pipelines-scripts son públicos: ningún repo necesita
 #      permisos extra para llamarlos
-#   2. (opcional) secret NVD_API_KEY para Dependency-Check
-#   3. (si usa SonarQube) secret SONAR_TOKEN y un runner self-hosted con visibilidad
-#      del servidor
+#   2. Sin secrets en los repos: el token de SonarQube y la llave NVD se leen de AWS SSM
+#      en tiempo de ejecución con OIDC (rol gha-secrets-reader, cuenta appsec)
+#   3. (si usa SonarQube) un runner self-hosted con visibilidad del servidor y AWS CLI
 # ═══════════════════════════════════════════════════════════════════════════
 
 name: Seguridad SSDLC
@@ -43,6 +43,7 @@ on:
 permissions:
   contents: read
   actions: read
+  id-token: write         # OIDC hacia AWS (lectura de tokens en SSM)
   pull-requests: write    # el consolidado comenta el veredicto en el PR
 
 jobs:
@@ -73,9 +74,8 @@ jobs:
     with:
       scripts-ref: v2.0.0
       # goprivate: "github.com/Simon-Movilidad/*"   # solo repos que dependen de go-kit
-    secrets:
-      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
-      # GO_PRIVATE_TOKEN: ${{ secrets.GO_PRIVATE_TOKEN }}
+    # secrets:
+    #   GO_PRIVATE_TOKEN: ${{ secrets.GO_PRIVATE_TOKEN }}
 
   # Etapa 5 · Contenedores — KICS + Hadolint (Dockerfile, compose, Kubernetes, Helm)
   contenedores:
@@ -101,8 +101,6 @@ jobs:
       sonar-host-url: "http://localhost:9095"
       # sonar-project-key: "mi-proyecto"     # por defecto, el nombre del repo
       # runner-label: "self-hosted"
-    secrets:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
   # Consolidado — PDF por motor, Quality Gate, JSON/SARIF y Excel. Falla si bloquea.
   # Debe listar en `needs` TODOS los jobs de motores que estén activos arriba.

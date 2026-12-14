@@ -57,11 +57,6 @@ on:
         type: number
         required: false
         default: 0
-    secrets:
-      SONAR_TOKEN:
-        description: "Token SonarQube con permiso 'Execute Analysis'"
-        required: true
-
 permissions:
   contents: read
 
@@ -72,13 +67,26 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      id-token: write
     env:
       SONAR_HOST_URL: ${{ inputs.sonar-host-url }}
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key || github.event.repository.name }}
       SONAR_DOCKER_NETWORK: ${{ inputs.sonar-docker-network }}
       SONAR_WAIT_SECONDS: "600"
     steps:
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::696715199730:role/gha-secrets-reader
+          aws-region: us-east-1
+          role-session-name: gha-${{ github.run_id }}
+
+      - name: Leer SONAR_TOKEN de SSM
+        run: |
+          VAL="$(aws ssm get-parameter --name /appsec/sonarqube/admin/api-token --with-decryption --query Parameter.Value --output text)"
+          echo "::add-mask::$VAL"
+          printf '%s=%s\n' SONAR_TOKEN "$VAL" >> "$GITHUB_ENV"
+
       - name: Checkout del repositorio
         uses: actions/checkout@v4
         with:
