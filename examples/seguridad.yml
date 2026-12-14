@@ -17,8 +17,8 @@
 # cambiarlos juntos (buscar y reemplazar).
 #
 # Pre-requisitos (una sola vez, a nivel organización):
-#   1. pipelines-centrales y pipelines-scripts con visibilidad Internal y
-#      Settings → Actions → Access: accesible desde repositorios de la organización
+#   1. pipelines-centrales y pipelines-scripts son públicos: ningún repo necesita
+#      permisos extra para llamarlos
 #   2. (opcional) secret NVD_API_KEY para Dependency-Check
 #   3. (si usa SonarQube) secret SONAR_TOKEN y un runner self-hosted con visibilidad
 #      del servidor
@@ -27,20 +27,18 @@
 name: Seguridad SSDLC
 
 on:
-  push:
-    branches:
-      - main
-      - develop
-      - "release/**"
-  pull_request:
-    branches:
-      - main
-      - uat
-      - develop
+  # Por ahora se ejecuta a mano: Actions → Seguridad SSDLC → Run workflow.
+  # Para automatizar, descomente los disparadores que quiera.
   workflow_dispatch: {}
-  schedule:
-    # Escaneo nocturno completo: lunes a viernes a las 2:00 AM UTC
-    - cron: "0 2 * * 1-5"
+  # push:
+  #   branches:
+  #     - main
+  # pull_request:
+  #   branches:
+  #     - main
+  # schedule:
+  #   # Escaneo nocturno completo: lunes a viernes a las 2:00 AM UTC
+  #   - cron: "0 2 * * 1-5"
 
 permissions:
   contents: read
